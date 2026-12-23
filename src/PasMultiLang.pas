@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.12.23.0000';
+const PASMULTILANG_VERSION='1.00.2026.12.23.0001';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -285,10 +285,21 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
               fContext:TPasMultiLangUTF8String;
               fOriginal:TPasMultiLangUTF8StringArray;
               fTranslated:TPasMultiLangUTF8StringArray;
+              // The following fields do keep the per entry metadata of a PO file, so that it can be written back out
+              // again without any loss when a translator file is rewritten via SavePO. They are empty for entries
+              // which do originate from a MO file or from the own binary format revision 0, since those do not carry
+              // this metadata at all.
+              fTranslatorComments:TPasMultiLangUTF8StringArray; // The "#  ..." lines
+              fExtractedComments:TPasMultiLangUTF8StringArray;  // The "#. ..." lines
+              fReferences:TPasMultiLangUTF8StringArray;         // The "#: ..." source reference lines
+              fFlags:TPasMultiLangUTF8StringArray;              // The "#, ..." flag tokens, for example "fuzzy"
+              fPreviousComments:TPasMultiLangUTF8StringArray;   // The "#| ..." previous untranslated string lines
              public
               constructor Create; reintroduce;
               destructor Destroy; override;
               function GetTranslated(const aPluralIndex:TPasMultiLangSizeInt=0;const aFallbackIndex:TPasMultiLangSizeInt=0):TPasMultiLangUTF8String;
+              // Returns whether this entry does carry the "fuzzy" flag, which does mark it as not yet reviewed
+              function IsFuzzy:boolean;
             end;
             TTranslationItemList=TPasMultiLangObjectGenericList<TTranslationItem>;
             TTranslationItemHashMap=TPasMultiLangUTF8StringHashMap<TTranslationItem>;
@@ -1335,6 +1346,11 @@ begin
  fContext:='';
  fOriginal:=nil;
  fTranslated:=nil;
+ fTranslatorComments:=nil;
+ fExtractedComments:=nil;
+ fReferences:=nil;
+ fFlags:=nil;
+ fPreviousComments:=nil;
 end;
 
 destructor TPasMultiLang.TTranslationItem.Destroy;
@@ -1342,7 +1358,24 @@ begin
  fContext:='';
  fOriginal:=nil;
  fTranslated:=nil;
+ fTranslatorComments:=nil;
+ fExtractedComments:=nil;
+ fReferences:=nil;
+ fFlags:=nil;
+ fPreviousComments:=nil;
  inherited Destroy;
+end;
+
+function TPasMultiLang.TTranslationItem.IsFuzzy:boolean;
+var Index:TPasMultiLangSizeInt;
+begin
+ result:=false;
+ for Index:=0 to length(fFlags)-1 do begin
+  if fFlags[Index]=TPasMultiLangUTF8String('fuzzy') then begin
+   result:=true;
+   exit;
+  end;
+ end;
 end;
 
 function TPasMultiLang.TTranslationItem.GetTranslated(const aPluralIndex:TPasMultiLangSizeInt;const aFallbackIndex:TPasMultiLangSizeInt):TPasMultiLangUTF8String;
@@ -1437,7 +1470,17 @@ procedure TPasMultiLang.LoadFromStream(const aStream:TStream);
    aStream.ReadBuffer(result[1],length(result));
   end;
  end;
-var Count:UInt32;
+ procedure ReadStringArray(out aArray:TPasMultiLangUTF8StringArray);
+ var ArrayCount,ArrayIndex:TPasMultiLangSizeInt;
+ begin
+  aArray:=nil;
+  ArrayCount:=ReadDWord;
+  SetLength(aArray,ArrayCount);
+  for ArrayIndex:=0 to ArrayCount-1 do begin
+   aArray[ArrayIndex]:=ReadString;
+  end;
+ end;
+var Count,Version:UInt32;
     Index,SubCount:TPasMultiLangSizeInt;
     TranslationItem:TTranslationItem;
 begin
@@ -1445,7 +1488,11 @@ begin
  try
   Clear(false);
   if ReadDWord=$32717e47 then begin
-   if ReadDWord=0 then begin
+   Version:=ReadDWord;
+   // Revision 0 does only store the context, the original strings and the translated strings; revision 1 does in
+   // addition store the per entry PO metadata (comments, source references and flags). Both are read here, while a
+   // higher and therefore unknown revision is skipped.
+   if Version<=1 then begin
     Count:=ReadDWord;
     while Count>0 do begin
      dec(Count);
@@ -1468,6 +1515,14 @@ begin
       while Index<SubCount do begin
        TranslationItem.fTranslated[Index]:=ReadString;
        inc(Index);
+      end;
+      // The per entry PO metadata is only present from revision 1 onwards
+      if Version>=1 then begin
+       ReadStringArray(TranslationItem.fTranslatorComments);
+       ReadStringArray(TranslationItem.fExtractedComments);
+       ReadStringArray(TranslationItem.fReferences);
+       ReadStringArray(TranslationItem.fFlags);
+       ReadStringArray(TranslationItem.fPreviousComments);
       end;
      finally
       try
@@ -1524,13 +1579,22 @@ procedure TPasMultiLang.SaveToStream(const aStream:TStream);
    aStream.WriteBuffer(aValue[1],length(aValue));
   end;
  end;
+ procedure WriteStringArray(const aArray:TPasMultiLangUTF8StringArray);
+ var ArrayIndex:TPasMultiLangSizeInt;
+ begin
+  WriteDWord(length(aArray));
+  for ArrayIndex:=0 to length(aArray)-1 do begin
+   WriteString(aArray[ArrayIndex]);
+  end;
+ end;
 var TranslationItem:TTranslationItem;
     Index:TPasMultiLangSizeInt;
 begin
  fMultipleReaderSingleWriterLock.AcquireRead;
  try
   WriteDWord($32717e47);
-  WriteDWord(0);
+  // Revision 1, which does in addition store the per entry PO metadata after the translated strings
+  WriteDWord(1);
   WriteDWord(fTranslationItemList.Count);
   if fTranslationItemList.Count>0 then begin
    for TranslationItem in fTranslationItemList do begin
@@ -1543,6 +1607,11 @@ begin
     for Index:=0 to length(TranslationItem.fTranslated)-1 do begin
      WriteString(TranslationItem.fTranslated[Index]);
     end;
+    WriteStringArray(TranslationItem.fTranslatorComments);
+    WriteStringArray(TranslationItem.fExtractedComments);
+    WriteStringArray(TranslationItem.fReferences);
+    WriteStringArray(TranslationItem.fFlags);
+    WriteStringArray(TranslationItem.fPreviousComments);
    end;
   end;
  finally
@@ -1565,7 +1634,14 @@ procedure TPasMultiLang.LoadPOFromStream(const aStream:TStream);
 var Data,Identifier,Context:TPasMultiLangUTF8String;
     CurrentChar:TPasMultiLangUTF8Char;
     Index,Len,Value,FlagStart:TPasMultiLangSizeInt;
-    Fuzzy,NextFuzzy:boolean;
+    // The comment lines are collected into these pending buffers as they are read, and they get attached to the
+    // entry which starts at the directly following msgid line, so that SavePO can write them back out again
+    PendingTranslatorComments,PendingExtractedComments,PendingReferences,PendingFlags,PendingPreviousComments:TPasMultiLangUTF8StringArray;
+ procedure AppendString(var aArray:TPasMultiLangUTF8StringArray;const aValue:TPasMultiLangUTF8String);
+ begin
+  SetLength(aArray,length(aArray)+1);
+  aArray[length(aArray)-1]:=aValue;
+ end;
  procedure SkipWhiteSpace;
  begin
   while (Index<=Len) and (Data[Index] in [#0..#9,#11..#12,#14..#32]) do begin
@@ -1591,6 +1667,20 @@ var Data,Identifier,Context:TPasMultiLangUTF8String;
    Identifier:=Identifier+TPasMultiLangUTF8String(Data[Index]);
    inc(Index);
   end;
+ end;
+ // Reads the content of a comment line, from the current position up to but not including the line break, after
+ // skipping a single leading space, which is the conventional separator between the comment marker and its content
+ function ReadCommentContent:TPasMultiLangUTF8String;
+ var Start:TPasMultiLangSizeInt;
+ begin
+  if (Index<=Len) and (Data[Index]=' ') then begin
+   inc(Index);
+  end;
+  Start:=Index;
+  while (Index<=Len) and not (Data[Index] in [#10,#13]) do begin
+   inc(Index);
+  end;
+  result:=Copy(Data,Start,Index-Start);
  end;
  function ParseString:TPasMultiLangUTF8String;
   function UTF32CharToUTF8(CharValue:UInt32):TPasMultiLangUTF8String;
@@ -1740,29 +1830,29 @@ var TranslationItem:TTranslationItem;
  procedure FlushTranslationItem;
  begin
   if (length(TranslationItem.fOriginal)>0) and (length(TranslationItem.fTranslated)>0) then begin
-   if Fuzzy and (length(TranslationItem.fOriginal[0])>0) then begin
-    // A fuzzy flagged entry is skipped here, just like GNU msgfmt does by default, so that an unreviewed translation
-    // (for example a machine made first translation) does not show up at runtime, but the original string is used as
-    // the fallback instead. The header entry (the one with an empty original string) is kept even when it is flagged
-    // as fuzzy, since it does carry the catalog metadata like the plural form information. The current item is just
-    // reset here instead of being added, so that the already allocated object can be reused for the next entry.
-    TranslationItem.fContext:='';
-    TranslationItem.fOriginal:=nil;
-    TranslationItem.fTranslated:=nil;
-   end else begin
-    fTranslationItemList.Add(TranslationItem);
-    // Only the msgid (the first original string) is used as the hash map key, just like GNU gettext does it, so that
-    // a possible msgid_plural (the second original string) does not overwrite a separate standalone entry which
-    // happens to use the very same string as its own msgid
-    fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[0])]:=TranslationItem;
-    TranslationItem:=TTranslationItem.Create;
-   end;
+   // The entry is kept as it is, fuzzy or not, so that it can be written back out again without any loss. A fuzzy
+   // flagged entry is still recognized as such via its flags at translation time, where its unreviewed translation
+   // is then skipped in favor of the original string, just like GNU msgfmt does by default when building a MO file.
+   fTranslationItemList.Add(TranslationItem);
+   // Only the msgid (the first original string) is used as the hash map key, just like GNU gettext does it, so that
+   // a possible msgid_plural (the second original string) does not overwrite a separate standalone entry which
+   // happens to use the very same string as its own msgid
+   fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[0])]:=TranslationItem;
+   TranslationItem:=TTranslationItem.Create;
   end;
-  // The fuzzy flag, which was collected from the comment lines in front of the msgid line, does belong to the entry
-  // which starts at that msgid line, so the pending flag is transferred to the current flag here, right at the point
-  // where the previous entry has just been flushed and the next one is about to begin
-  Fuzzy:=NextFuzzy;
-  NextFuzzy:=false;
+  // The comment lines which were collected since the previous entry do belong to the entry which is about to begin
+  // now at the just seen msgid line, so they are moved from the pending buffers onto the current (fresh) item here,
+  // and the pending buffers are cleared for the next entry
+  TranslationItem.fTranslatorComments:=PendingTranslatorComments;
+  TranslationItem.fExtractedComments:=PendingExtractedComments;
+  TranslationItem.fReferences:=PendingReferences;
+  TranslationItem.fFlags:=PendingFlags;
+  TranslationItem.fPreviousComments:=PendingPreviousComments;
+  PendingTranslatorComments:=nil;
+  PendingExtractedComments:=nil;
+  PendingReferences:=nil;
+  PendingFlags:=nil;
+  PendingPreviousComments:=nil;
  end;
 begin
  try
@@ -1778,8 +1868,11 @@ begin
       aStream.ReadBuffer(Data[1],aStream.Size);
       TranslationItem:=TTranslationItem.Create;
       try
-       Fuzzy:=false;
-       NextFuzzy:=false;
+       PendingTranslatorComments:=nil;
+       PendingExtractedComments:=nil;
+       PendingReferences:=nil;
+       PendingFlags:=nil;
+       PendingPreviousComments:=nil;
        Index:=1;
        Len:=length(Data);
        while Index<=Len do begin
@@ -1834,15 +1927,24 @@ begin
            end;
           end;
           '#':begin
-           // A comment line. Only the flag comment (a line which does start with "#,") is of interest here, since it
-           // can carry the "fuzzy" flag, which does mark the directly following entry as not yet reviewed. All other
-           // comment kinds (translator comments "# ", extracted comments "#.", source references "#:" and the
-           // previous untranslated string "#|") are simply skipped over here.
+           // A comment line. The character right after the "#" does determine its kind: "." is an extracted
+           // comment, ":" a source reference, "," a flag list (which may carry the "fuzzy" flag), "|" the previous
+           // untranslated string, and anything else (including a space) a plain translator comment. Every kind is
+           // collected into its own pending buffer, so that it can be written back out again by SavePO.
            inc(Index);
-           if (Index<=Len) and (Data[Index]=',') then begin
+           if (Index<=Len) and (Data[Index]='.') then begin
             inc(Index);
-            // The flags are a comma separated list, for example "fuzzy, c-format", so every single flag token gets
-            // compared against "fuzzy" here
+            AppendString(PendingExtractedComments,ReadCommentContent);
+           end else if (Index<=Len) and (Data[Index]=':') then begin
+            inc(Index);
+            AppendString(PendingReferences,ReadCommentContent);
+           end else if (Index<=Len) and (Data[Index]='|') then begin
+            inc(Index);
+            AppendString(PendingPreviousComments,ReadCommentContent);
+           end else if (Index<=Len) and (Data[Index]=',') then begin
+            inc(Index);
+            // The flags are a comma separated list, for example "fuzzy, c-format", so every single flag token is
+            // collected on its own here
             while (Index<=Len) and not (Data[Index] in [#10,#13]) do begin
              while (Index<=Len) and (Data[Index] in [#0..#9,#11..#12,#14..#32,',']) do begin
               inc(Index);
@@ -1851,10 +1953,12 @@ begin
              while (Index<=Len) and not (Data[Index] in [#0..#32,',']) do begin
               inc(Index);
              end;
-             if Copy(Data,FlagStart,Index-FlagStart)=TPasMultiLangUTF8String('fuzzy') then begin
-              NextFuzzy:=true;
+             if Index>FlagStart then begin
+              AppendString(PendingFlags,Copy(Data,FlagStart,Index-FlagStart));
              end;
             end;
+           end else begin
+            AppendString(PendingTranslatorComments,ReadCommentContent);
            end;
            SkipLine;
           end;
@@ -1961,12 +2065,50 @@ var TranslationItem:TTranslationItem;
    aStream.WriteBuffer(aString[1],length(aString));
   end;
  end;
+ // Writes one comment line per array element, each one prefixed with the given marker ("#", "#.", "#:" or "#|")
+ // and a separating space, or just the bare marker for an empty line
+ procedure WriteCommentLines(const aPrefix:TPasMultiLangUTF8String;const aLines:TPasMultiLangUTF8StringArray);
+ var LineIndex:TPasMultiLangSizeInt;
+ begin
+  for LineIndex:=0 to length(aLines)-1 do begin
+   if length(aLines[LineIndex])>0 then begin
+    WriteString(aPrefix+TPasMultiLangUTF8String(' ')+aLines[LineIndex]+#10);
+   end else begin
+    WriteString(aPrefix+#10);
+   end;
+  end;
+ end;
+ // Writes the "#," flag line, for example "#, fuzzy, c-format", if there is at least one flag
+ procedure WriteFlagLine(const aFlags:TPasMultiLangUTF8StringArray);
+ var FlagIndex:TPasMultiLangSizeInt;
+     FlagLine:TPasMultiLangUTF8String;
+ begin
+  if length(aFlags)>0 then begin
+   FlagLine:='#,';
+   for FlagIndex:=0 to length(aFlags)-1 do begin
+    if FlagIndex=0 then begin
+     FlagLine:=FlagLine+TPasMultiLangUTF8String(' ')+aFlags[FlagIndex];
+    end else begin
+     FlagLine:=FlagLine+TPasMultiLangUTF8String(', ')+aFlags[FlagIndex];
+    end;
+   end;
+   WriteString(FlagLine+#10);
+  end;
+ end;
 var Index:TPasMultiLangSizeInt;
 begin
  fMultipleReaderSingleWriterLock.AcquireRead;
  try
   for TranslationItem in fTranslationItemList do begin
    if length(TranslationItem.fOriginal)>0 then begin
+    // The per entry metadata is written first, in the canonical GNU gettext order: translator comments, extracted
+    // comments, source references, flags and then the previous untranslated string, so that a translator file does
+    // round trip through a load and a save without any loss
+    WriteCommentLines('#',TranslationItem.fTranslatorComments);
+    WriteCommentLines('#.',TranslationItem.fExtractedComments);
+    WriteCommentLines('#:',TranslationItem.fReferences);
+    WriteFlagLine(TranslationItem.fFlags);
+    WriteCommentLines('#|',TranslationItem.fPreviousComments);
     if length(TranslationItem.fContext)>0 then begin
      WriteString('msgctxt "'+EscapeString(TranslationItem.fContext)+'"'#10);
     end;
@@ -2172,15 +2314,19 @@ var HashMapKey:TPasMultiLangUTF8String;
 begin
  HashMapKey:=GetHashMapKey(aContext,aOriginal);
  TranslationItem:=fTranslationItemHashMap[HashMapKey];
- if assigned(TranslationItem) then begin
+ if assigned(TranslationItem) and not TranslationItem.IsFuzzy then begin
   result:=TranslationItem.GetTranslated(aPluralIndex,aFallbackIndex);
  end else begin
+  // The entry is either not present at all, or it is present but flagged as fuzzy, which does mark its translation
+  // as not yet reviewed. In both cases the original string is used instead, just like the GNU gettext runtime does
+  // with a MO file that msgfmt did build without the fuzzy entries. The source language fallback index does select
+  // between the singular and the plural original here.
   if (length(aOriginalPlural)>0) and (aFallbackIndex>0) then begin
    result:=aOriginalPlural;
   end else begin
    result:=aOriginal;
   end;
-  if aCreateIfNotExist then begin
+  if aCreateIfNotExist and not assigned(TranslationItem) then begin
    fMultipleReaderSingleWriterLock.ReadToWrite;
    try
     TranslationItem:=TTranslationItem.Create;
