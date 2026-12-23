@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.09.12.0000';
+const PASMULTILANG_VERSION='1.00.2026.12.23.0000';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -288,7 +288,7 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
              public
               constructor Create; reintroduce;
               destructor Destroy; override;
-              function GetTranslated(const aPluralIndex:TPasMultiLangSizeInt=0):TPasMultiLangUTF8String;
+              function GetTranslated(const aPluralIndex:TPasMultiLangSizeInt=0;const aFallbackIndex:TPasMultiLangSizeInt=0):TPasMultiLangUTF8String;
             end;
             TTranslationItemList=TPasMultiLangObjectGenericList<TTranslationItem>;
             TTranslationItemHashMap=TPasMultiLangUTF8StringHashMap<TTranslationItem>;
@@ -707,6 +707,9 @@ var Position,LineEnd,Len:TPasMultiLangSizeInt;
  var Index:TPasMultiLangSizeInt;
  begin
   result:=aString;
+  // Force a private copy of the string, since the loop below does write into the string buffer through a pointer,
+  // which would otherwise mutate the still shared source string (the stored header translation) in place as well
+  UniqueString(result);
   for Index:=1 to length(result) do begin
    if result[Index] in ['A'..'Z'] then begin
     inc(PPasMultiLangUInt8(@result[Index])^,ord('a')-ord('A'));
@@ -1342,9 +1345,10 @@ begin
  inherited Destroy;
 end;
 
-function TPasMultiLang.TTranslationItem.GetTranslated(const aPluralIndex:TPasMultiLangSizeInt):TPasMultiLangUTF8String;
+function TPasMultiLang.TTranslationItem.GetTranslated(const aPluralIndex:TPasMultiLangSizeInt;const aFallbackIndex:TPasMultiLangSizeInt):TPasMultiLangUTF8String;
 var Index:TPasMultiLangSizeInt;
 begin
+ // At first try the translated string for the plural form index of the target language
  if aPluralIndex<0 then begin
   Index:=0;
  end else if aPluralIndex>=length(fTranslated) then begin
@@ -1358,12 +1362,17 @@ begin
   result:='';
  end;
  if length(result)=0 then begin
-  if aPluralIndex<0 then begin
+  // The translation is missing or empty, so fall back to the original string. The original strings do follow the
+  // plural rule of the source language (the English one), so the source language fallback index must be used for
+  // indexing into them here, and not the target language plural form index, since otherwise a count of for example
+  // five would wrongly yield the English singular form for a target language like Japanese, which does have only a
+  // single plural form and therefore a plural form index of always zero
+  if aFallbackIndex<0 then begin
    Index:=0;
-  end else if aPluralIndex>=length(fOriginal) then begin
+  end else if aFallbackIndex>=length(fOriginal) then begin
    Index:=length(fOriginal)-1;
   end else begin
-   Index:=aPluralIndex;
+   Index:=aFallbackIndex;
   end;
   if (Index>=0) and (Index<length(fOriginal)) then begin
    result:=fOriginal[Index];
@@ -1464,8 +1473,11 @@ begin
       try
        fTranslationItemList.Add(TranslationItem);
       finally
-       for Index:=0 to length(TranslationItem.fOriginal)-1 do begin
-        fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[Index])]:=TranslationItem;
+       // Only the msgid (the first original string) is used as the hash map key, just like GNU gettext does it, so
+       // that a possible msgid_plural (the second original string) does not overwrite a separate standalone entry
+       // which happens to use the very same string as its own msgid
+       if length(TranslationItem.fOriginal)>0 then begin
+        fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[0])]:=TranslationItem;
        end;
       end;
      end;
@@ -1552,7 +1564,8 @@ end;
 procedure TPasMultiLang.LoadPOFromStream(const aStream:TStream);
 var Data,Identifier,Context:TPasMultiLangUTF8String;
     CurrentChar:TPasMultiLangUTF8Char;
-    Index,Len,Value:TPasMultiLangSizeInt;
+    Index,Len,Value,FlagStart:TPasMultiLangSizeInt;
+    Fuzzy,NextFuzzy:boolean;
  procedure SkipWhiteSpace;
  begin
   while (Index<=Len) and (Data[Index] in [#0..#9,#11..#12,#14..#32]) do begin
@@ -1725,15 +1738,31 @@ var Data,Identifier,Context:TPasMultiLangUTF8String;
  end;
 var TranslationItem:TTranslationItem;
  procedure FlushTranslationItem;
- var Index:TPasMultiLangSizeInt;
  begin
   if (length(TranslationItem.fOriginal)>0) and (length(TranslationItem.fTranslated)>0) then begin
-   fTranslationItemList.Add(TranslationItem);
-   for Index:=0 to length(TranslationItem.fOriginal)-1 do begin
-    fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[Index])]:=TranslationItem;
+   if Fuzzy and (length(TranslationItem.fOriginal[0])>0) then begin
+    // A fuzzy flagged entry is skipped here, just like GNU msgfmt does by default, so that an unreviewed translation
+    // (for example a machine made first translation) does not show up at runtime, but the original string is used as
+    // the fallback instead. The header entry (the one with an empty original string) is kept even when it is flagged
+    // as fuzzy, since it does carry the catalog metadata like the plural form information. The current item is just
+    // reset here instead of being added, so that the already allocated object can be reused for the next entry.
+    TranslationItem.fContext:='';
+    TranslationItem.fOriginal:=nil;
+    TranslationItem.fTranslated:=nil;
+   end else begin
+    fTranslationItemList.Add(TranslationItem);
+    // Only the msgid (the first original string) is used as the hash map key, just like GNU gettext does it, so that
+    // a possible msgid_plural (the second original string) does not overwrite a separate standalone entry which
+    // happens to use the very same string as its own msgid
+    fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[0])]:=TranslationItem;
+    TranslationItem:=TTranslationItem.Create;
    end;
-   TranslationItem:=TTranslationItem.Create;
   end;
+  // The fuzzy flag, which was collected from the comment lines in front of the msgid line, does belong to the entry
+  // which starts at that msgid line, so the pending flag is transferred to the current flag here, right at the point
+  // where the previous entry has just been flushed and the next one is about to begin
+  Fuzzy:=NextFuzzy;
+  NextFuzzy:=false;
  end;
 begin
  try
@@ -1749,6 +1778,8 @@ begin
       aStream.ReadBuffer(Data[1],aStream.Size);
       TranslationItem:=TTranslationItem.Create;
       try
+       Fuzzy:=false;
+       NextFuzzy:=false;
        Index:=1;
        Len:=length(Data);
        while Index<=Len do begin
@@ -1802,6 +1833,31 @@ begin
             SkipLine;
            end;
           end;
+          '#':begin
+           // A comment line. Only the flag comment (a line which does start with "#,") is of interest here, since it
+           // can carry the "fuzzy" flag, which does mark the directly following entry as not yet reviewed. All other
+           // comment kinds (translator comments "# ", extracted comments "#.", source references "#:" and the
+           // previous untranslated string "#|") are simply skipped over here.
+           inc(Index);
+           if (Index<=Len) and (Data[Index]=',') then begin
+            inc(Index);
+            // The flags are a comma separated list, for example "fuzzy, c-format", so every single flag token gets
+            // compared against "fuzzy" here
+            while (Index<=Len) and not (Data[Index] in [#10,#13]) do begin
+             while (Index<=Len) and (Data[Index] in [#0..#9,#11..#12,#14..#32,',']) do begin
+              inc(Index);
+             end;
+             FlagStart:=Index;
+             while (Index<=Len) and not (Data[Index] in [#0..#32,',']) do begin
+              inc(Index);
+             end;
+             if Copy(Data,FlagStart,Index-FlagStart)=TPasMultiLangUTF8String('fuzzy') then begin
+              NextFuzzy:=true;
+             end;
+            end;
+           end;
+           SkipLine;
+          end;
           else begin
            SkipLine;
           end;
@@ -1848,8 +1904,12 @@ var TranslationItem:TTranslationItem;
   Len:=length(aString);
   while Index<=Len do begin
    case aString[Index] of
-    '''':begin
-     result:=result+'\''';
+    '\':begin
+     // The backslash itself must be escaped as well, since otherwise a Windows path like C:\new would get mangled on
+     // the next load, and it must be handled in front of all the other cases, so that it does not double escape the
+     // backslashes which they do emit themselves. A single quote on the other hand is written out verbatim via the
+     // else branch below, since it does not need any escaping at all and msgfmt does reject a "\'" escape sequence.
+     result:=result+'\\';
      inc(Index);
     end;
     '"':begin
@@ -1914,11 +1974,23 @@ begin
     if length(TranslationItem.fOriginal)>1 then begin
      WriteString('msgid_plural "'+EscapeString(TranslationItem.fOriginal[1])+'"'#10);
     end;
-    if length(TranslationItem.fTranslated)=1 then begin
-     WriteString('msgstr "'+EscapeString(TranslationItem.fTranslated[0])+'"'#10);
-    end else if length(TranslationItem.fTranslated)>1 then begin
-     for Index:=0 to length(TranslationItem.fTranslated)-1 do begin
-      WriteString('msgstr['+TPasMultiLangUTF8String(IntToStr(Index))+'] "'+EscapeString(TranslationItem.fTranslated[Index])+'"'#10);
+    if length(TranslationItem.fOriginal)>1 then begin
+     // A plural message (one which does have a msgid_plural) must always use the indexed msgstr[N] form, even when
+     // the target language does have only a single plural form (as Japanese, Chinese and Korean do), since msgfmt
+     // does reject a plain msgstr for a message which does have a msgid_plural with a syntax error
+     if length(TranslationItem.fTranslated)>0 then begin
+      for Index:=0 to length(TranslationItem.fTranslated)-1 do begin
+       WriteString('msgstr['+TPasMultiLangUTF8String(IntToStr(Index))+'] "'+EscapeString(TranslationItem.fTranslated[Index])+'"'#10);
+      end;
+     end else begin
+      WriteString('msgstr[0] ""'#10);
+     end;
+    end else begin
+     // A singular message (one without a msgid_plural) must use the plain msgstr form instead
+     if length(TranslationItem.fTranslated)>0 then begin
+      WriteString('msgstr "'+EscapeString(TranslationItem.fTranslated[0])+'"'#10);
+     end else begin
+      WriteString('msgstr ""'#10);
      end;
     end;
     WriteString(#10);
@@ -1986,7 +2058,7 @@ type TMOFileHeader=packed record
 var MOFileHeader:TMOFileHeader;
     OriginalStringTable,TranslatedStringTable:TMOStringTable;
     Index:UInt32;
-    SubIndex,Position:TPasMultiLangSizeInt;
+    Position:TPasMultiLangSizeInt;
     RawOriginal,RawTranslated:TPasMultiLangUTF8String;
     TranslationItem:TTranslationItem;
 begin
@@ -2053,8 +2125,11 @@ begin
          try
           fTranslationItemList.Add(TranslationItem);
          finally
-          for SubIndex:=0 to length(TranslationItem.fOriginal)-1 do begin
-           fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[SubIndex])]:=TranslationItem;
+          // Only the msgid (the first original string) is used as the hash map key, just like GNU gettext does it, so
+          // that a possible msgid_plural (the second original string) does not overwrite a separate standalone entry
+          // which happens to use the very same string as its own msgid
+          if length(TranslationItem.fOriginal)>0 then begin
+           fTranslationItemHashMap[GetHashMapKey(TranslationItem.fContext,TranslationItem.fOriginal[0])]:=TranslationItem;
           end;
          end;
         end;
@@ -2098,7 +2173,7 @@ begin
  HashMapKey:=GetHashMapKey(aContext,aOriginal);
  TranslationItem:=fTranslationItemHashMap[HashMapKey];
  if assigned(TranslationItem) then begin
-  result:=TranslationItem.GetTranslated(aPluralIndex);
+  result:=TranslationItem.GetTranslated(aPluralIndex,aFallbackIndex);
  end else begin
   if (length(aOriginalPlural)>0) and (aFallbackIndex>0) then begin
    result:=aOriginalPlural;
