@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.12.23.0001';
+const PASMULTILANG_VERSION='1.00.2026.12.23.0002';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -309,6 +309,10 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
        fTranslationItemHashMap:TTranslationItemHashMap;
        fCountPluralForms:TPasMultiLangSizeInt;
        fPluralFormInstructions:TPasMultiLangPluralFormInstructions;
+       // The raw "#~ ..." lines of the obsolete entries of a PO file, together with any comment lines which did
+       // directly precede such an obsolete entry, kept verbatim so that they can be written back out again at the
+       // very end by SavePO without being confused with the active entries
+       fObsoleteLines:TPasMultiLangUTF8StringArray;
       protected
        class function RoundUpToPowerOfTwoSizeUInt(x:TPasMultiLangSizeUInt):TPasMultiLangSizeUInt; static;
        class function GetHashMapKey(const aContext,aOriginal:TPasMultiLangUTF8String):TPasMultiLangUTF8String; static;
@@ -1425,6 +1429,7 @@ begin
  fTranslationItemList.OwnsObjects:=true;
  fTranslationItemHashMap:=TTranslationItemHashMap.Create(nil);
  fPluralFormInstructions:=nil;
+ fObsoleteLines:=nil;
  SetDefaultPluralFormsUnlocked;
 end;
 
@@ -1444,6 +1449,7 @@ begin
  try
   fTranslationItemList.Clear;
   fTranslationItemHashMap.Clear;
+  fObsoleteLines:=nil;
   SetDefaultPluralFormsUnlocked;
  finally
   if aLock then begin
@@ -1490,9 +1496,10 @@ begin
   if ReadDWord=$32717e47 then begin
    Version:=ReadDWord;
    // Revision 0 does only store the context, the original strings and the translated strings; revision 1 does in
-   // addition store the per entry PO metadata (comments, source references and flags). Both are read here, while a
-   // higher and therefore unknown revision is skipped.
-   if Version<=1 then begin
+   // addition store the per entry PO metadata (comments, source references and flags); revision 2 does in addition
+   // store the obsolete entry lines after all entries. All of them are read here, while a higher and therefore
+   // unknown revision is skipped.
+   if Version<=2 then begin
     Count:=ReadDWord;
     while Count>0 do begin
      dec(Count);
@@ -1536,6 +1543,10 @@ begin
        end;
       end;
      end;
+    end;
+    // The obsolete entry lines are only present from revision 2 onwards
+    if Version>=2 then begin
+     ReadStringArray(fObsoleteLines);
     end;
    end;
   end;
@@ -1593,8 +1604,9 @@ begin
  fMultipleReaderSingleWriterLock.AcquireRead;
  try
   WriteDWord($32717e47);
-  // Revision 1, which does in addition store the per entry PO metadata after the translated strings
-  WriteDWord(1);
+  // Revision 2, which does in addition store the per entry PO metadata after the translated strings and the list of
+  // obsolete entry lines after all entries
+  WriteDWord(2);
   WriteDWord(fTranslationItemList.Count);
   if fTranslationItemList.Count>0 then begin
    for TranslationItem in fTranslationItemList do begin
@@ -1614,6 +1626,7 @@ begin
     WriteStringArray(TranslationItem.fPreviousComments);
    end;
   end;
+  WriteStringArray(fObsoleteLines);
  finally
   fMultipleReaderSingleWriterLock.ReleaseRead;
  end;
@@ -1633,7 +1646,7 @@ end;
 procedure TPasMultiLang.LoadPOFromStream(const aStream:TStream);
 var Data,Identifier,Context:TPasMultiLangUTF8String;
     CurrentChar:TPasMultiLangUTF8Char;
-    Index,Len,Value,FlagStart:TPasMultiLangSizeInt;
+    Index,Len,Value,FlagStart,FlagEnd,CommentLineStart:TPasMultiLangSizeInt;
     // The comment lines are collected into these pending buffers as they are read, and they get attached to the
     // entry which starts at the directly following msgid line, so that SavePO can write them back out again
     PendingTranslatorComments,PendingExtractedComments,PendingReferences,PendingFlags,PendingPreviousComments:TPasMultiLangUTF8StringArray;
@@ -1827,6 +1840,46 @@ var Data,Identifier,Context:TPasMultiLangUTF8String;
   end;
  end;
 var TranslationItem:TTranslationItem;
+ // Reconstructs the currently pending comment lines in the canonical GNU gettext order and moves them into the
+ // obsolete section, then clears the pending buffers. Used when an obsolete ("#~") entry does follow those comments,
+ // so that they stay with the obsolete entry instead of leaking onto the next active entry.
+ procedure FlushPendingCommentsToObsolete;
+ var CommentIndex:TPasMultiLangSizeInt;
+     FlagLine:TPasMultiLangUTF8String;
+ begin
+  for CommentIndex:=0 to length(PendingTranslatorComments)-1 do begin
+   if length(PendingTranslatorComments[CommentIndex])>0 then begin
+    AppendString(fObsoleteLines,TPasMultiLangUTF8String('# ')+PendingTranslatorComments[CommentIndex]);
+   end else begin
+    AppendString(fObsoleteLines,TPasMultiLangUTF8String('#'));
+   end;
+  end;
+  for CommentIndex:=0 to length(PendingExtractedComments)-1 do begin
+   AppendString(fObsoleteLines,TPasMultiLangUTF8String('#. ')+PendingExtractedComments[CommentIndex]);
+  end;
+  for CommentIndex:=0 to length(PendingReferences)-1 do begin
+   AppendString(fObsoleteLines,TPasMultiLangUTF8String('#: ')+PendingReferences[CommentIndex]);
+  end;
+  if length(PendingFlags)>0 then begin
+   FlagLine:='#,';
+   for CommentIndex:=0 to length(PendingFlags)-1 do begin
+    if CommentIndex=0 then begin
+     FlagLine:=FlagLine+TPasMultiLangUTF8String(' ')+PendingFlags[CommentIndex];
+    end else begin
+     FlagLine:=FlagLine+TPasMultiLangUTF8String(', ')+PendingFlags[CommentIndex];
+    end;
+   end;
+   AppendString(fObsoleteLines,FlagLine);
+  end;
+  for CommentIndex:=0 to length(PendingPreviousComments)-1 do begin
+   AppendString(fObsoleteLines,TPasMultiLangUTF8String('#| ')+PendingPreviousComments[CommentIndex]);
+  end;
+  PendingTranslatorComments:=nil;
+  PendingExtractedComments:=nil;
+  PendingReferences:=nil;
+  PendingFlags:=nil;
+  PendingPreviousComments:=nil;
+ end;
  procedure FlushTranslationItem;
  begin
   if (length(TranslationItem.fOriginal)>0) and (length(TranslationItem.fTranslated)>0) then begin
@@ -1927,12 +1980,23 @@ begin
            end;
           end;
           '#':begin
-           // A comment line. The character right after the "#" does determine its kind: "." is an extracted
-           // comment, ":" a source reference, "," a flag list (which may carry the "fuzzy" flag), "|" the previous
-           // untranslated string, and anything else (including a space) a plain translator comment. Every kind is
-           // collected into its own pending buffer, so that it can be written back out again by SavePO.
+           // A comment line. The character right after the "#" does determine its kind: "~" is an obsolete entry
+           // line, "." an extracted comment, ":" a source reference, "," a flag list (which may carry the "fuzzy"
+           // flag), "|" the previous untranslated string, and anything else (including a space) a plain translator
+           // comment. Every kind is collected into its own pending buffer, so that SavePO can write it back out.
+           CommentLineStart:=Index;
            inc(Index);
-           if (Index<=Len) and (Data[Index]='.') then begin
+           if (Index<=Len) and (Data[Index]='~') then begin
+            // An obsolete entry line ("#~ ..."). Any comments collected directly in front of it do belong to it, so
+            // they are moved into the obsolete section as well, and then the whole line is stored verbatim there.
+            // This keeps obsolete entries from leaking into the next active entry (where a stray fuzzy flag would
+            // even suppress its translation), and it also keeps them from getting lost at the end of the file.
+            FlushPendingCommentsToObsolete;
+            while (Index<=Len) and not (Data[Index] in [#10,#13]) do begin
+             inc(Index);
+            end;
+            AppendString(fObsoleteLines,Copy(Data,CommentLineStart,Index-CommentLineStart));
+           end else if (Index<=Len) and (Data[Index]='.') then begin
             inc(Index);
             AppendString(PendingExtractedComments,ReadCommentContent);
            end else if (Index<=Len) and (Data[Index]=':') then begin
@@ -1943,18 +2007,26 @@ begin
             AppendString(PendingPreviousComments,ReadCommentContent);
            end else if (Index<=Len) and (Data[Index]=',') then begin
             inc(Index);
-            // The flags are a comma separated list, for example "fuzzy, c-format", so every single flag token is
-            // collected on its own here
+            // The flags are a comma separated list, for example "fuzzy, c-format" or "c-format, range: 0..10". The
+            // tokens are only separated at the commas here, not at the inner whitespace, since a flag value such as
+            // "range: 0..10" does contain a space of its own, and each token is trimmed of its surrounding spaces.
             while (Index<=Len) and not (Data[Index] in [#10,#13]) do begin
-             while (Index<=Len) and (Data[Index] in [#0..#9,#11..#12,#14..#32,',']) do begin
-              inc(Index);
-             end;
              FlagStart:=Index;
-             while (Index<=Len) and not (Data[Index] in [#0..#32,',']) do begin
+             while (Index<=Len) and not (Data[Index] in [#10,#13,',']) do begin
               inc(Index);
              end;
-             if Index>FlagStart then begin
-              AppendString(PendingFlags,Copy(Data,FlagStart,Index-FlagStart));
+             FlagEnd:=Index;
+             while (FlagStart<FlagEnd) and (Data[FlagStart] in [#0..#32]) do begin
+              inc(FlagStart);
+             end;
+             while (FlagEnd>FlagStart) and (Data[FlagEnd-1] in [#0..#32]) do begin
+              dec(FlagEnd);
+             end;
+             if FlagEnd>FlagStart then begin
+              AppendString(PendingFlags,Copy(Data,FlagStart,FlagEnd-FlagStart));
+             end;
+             if (Index<=Len) and (Data[Index]=',') then begin
+              inc(Index);
              end;
             end;
            end else begin
@@ -2137,6 +2209,11 @@ begin
     end;
     WriteString(#10);
    end;
+  end;
+  // The obsolete entries are written out last, verbatim and as a block, just like GNU gettext does place them at
+  // the very end of a PO file
+  for Index:=0 to length(fObsoleteLines)-1 do begin
+   WriteString(fObsoleteLines[Index]+#10);
   end;
  finally
   fMultipleReaderSingleWriterLock.ReleaseRead;
