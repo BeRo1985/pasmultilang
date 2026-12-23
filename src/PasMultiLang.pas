@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.12.23.0002';
+const PASMULTILANG_VERSION='1.00.2026.12.23.0003';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -328,12 +328,12 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
        procedure Clear(const aLock:boolean=true);
        procedure LoadFromStream(const aStream:TStream);
        procedure LoadFromFile(const aFileName:string);
-       procedure SaveToStream(const aStream:TStream);
-       procedure SaveToFile(const aFileName:string);
+       procedure SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false);
+       procedure SaveToFile(const aFileName:string;const aWithMetadata:boolean=false);
        procedure LoadPOFromStream(const aStream:TStream);
        procedure LoadPOFromFile(const aFileName:string);
-       procedure SavePOToStream(const aStream:TStream);
-       procedure SavePOToFile(const aFileName:string);
+       procedure SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false);
+       procedure SavePOToFile(const aFileName:string;const aWithMetadata:boolean=false);
        procedure LoadMOFromStream(const aStream:TStream);
        procedure LoadMOFromFile(const aFileName:string);
        function Translate(const aOriginal:TPasMultiLangUTF8String;const aPluralIndex:TPasMultiLangSizeInt=0;const aCreateIfNotExist:boolean=false):TPasMultiLangUTF8String; overload;
@@ -1567,7 +1567,7 @@ begin
  end;
 end;
 
-procedure TPasMultiLang.SaveToStream(const aStream:TStream);
+procedure TPasMultiLang.SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false);
  procedure WriteDWord(const aValue:UInt32);
 {$ifdef BIG_ENDIAN}
  var Value:UInt32;
@@ -1604,8 +1604,10 @@ begin
  fMultipleReaderSingleWriterLock.AcquireRead;
  try
   WriteDWord($32717e47);
-  // Revision 2, which does in addition store the per entry PO metadata after the translated strings and the list of
-  // obsolete entry lines after all entries
+  // The format stays at revision 2 regardless, so that the reader does always expect the metadata section. When
+  // aWithMetadata is false, that section is simply written out empty, which means a delivered catalog does then
+  // carry neither the translator comments and source references nor the obsolete entries, but it does stay a
+  // valid revision 2 file.
   WriteDWord(2);
   WriteDWord(fTranslationItemList.Count);
   if fTranslationItemList.Count>0 then begin
@@ -1619,25 +1621,38 @@ begin
     for Index:=0 to length(TranslationItem.fTranslated)-1 do begin
      WriteString(TranslationItem.fTranslated[Index]);
     end;
-    WriteStringArray(TranslationItem.fTranslatorComments);
-    WriteStringArray(TranslationItem.fExtractedComments);
-    WriteStringArray(TranslationItem.fReferences);
-    WriteStringArray(TranslationItem.fFlags);
-    WriteStringArray(TranslationItem.fPreviousComments);
+    if aWithMetadata then begin
+     WriteStringArray(TranslationItem.fTranslatorComments);
+     WriteStringArray(TranslationItem.fExtractedComments);
+     WriteStringArray(TranslationItem.fReferences);
+     WriteStringArray(TranslationItem.fFlags);
+     WriteStringArray(TranslationItem.fPreviousComments);
+    end else begin
+     // Five empty metadata arrays, so that the stream does stay a valid revision 2 stream
+     WriteDWord(0);
+     WriteDWord(0);
+     WriteDWord(0);
+     WriteDWord(0);
+     WriteDWord(0);
+    end;
    end;
   end;
-  WriteStringArray(fObsoleteLines);
+  if aWithMetadata then begin
+   WriteStringArray(fObsoleteLines);
+  end else begin
+   WriteDWord(0); // No obsolete entries, so that the stream does stay a valid revision 2 stream
+  end;
  finally
   fMultipleReaderSingleWriterLock.ReleaseRead;
  end;
 end;
 
-procedure TPasMultiLang.SaveToFile(const aFileName:string);
+procedure TPasMultiLang.SaveToFile(const aFileName:string;const aWithMetadata:boolean=false);
 var FileStream:TFileStream;
 begin
  FileStream:=TFileStream.Create(aFileName,fmCreate);
  try
-  SaveToStream(FileStream);
+  SaveToStream(FileStream,aWithMetadata);
  finally
   FreeAndNil(FileStream);
  end;
@@ -2070,7 +2085,7 @@ begin
  end;
 end;
 
-procedure TPasMultiLang.SavePOToStream(const aStream:TStream);
+procedure TPasMultiLang.SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false);
 var TranslationItem:TTranslationItem;
  function EscapeString(const aString:TPasMultiLangUTF8String):TPasMultiLangUTF8String;
  var Index,Len:TPasMultiLangSizeInt;
@@ -2175,12 +2190,15 @@ begin
    if length(TranslationItem.fOriginal)>0 then begin
     // The per entry metadata is written first, in the canonical GNU gettext order: translator comments, extracted
     // comments, source references, flags and then the previous untranslated string, so that a translator file does
-    // round trip through a load and a save without any loss
-    WriteCommentLines('#',TranslationItem.fTranslatorComments);
-    WriteCommentLines('#.',TranslationItem.fExtractedComments);
-    WriteCommentLines('#:',TranslationItem.fReferences);
-    WriteFlagLine(TranslationItem.fFlags);
-    WriteCommentLines('#|',TranslationItem.fPreviousComments);
+    // round trip through a load and a save without any loss. When aWithMetadata is false, all of it is omitted, so
+    // that a delivered catalog does carry only the bare msgid and msgstr lines.
+    if aWithMetadata then begin
+     WriteCommentLines('#',TranslationItem.fTranslatorComments);
+     WriteCommentLines('#.',TranslationItem.fExtractedComments);
+     WriteCommentLines('#:',TranslationItem.fReferences);
+     WriteFlagLine(TranslationItem.fFlags);
+     WriteCommentLines('#|',TranslationItem.fPreviousComments);
+    end;
     if length(TranslationItem.fContext)>0 then begin
      WriteString('msgctxt "'+EscapeString(TranslationItem.fContext)+'"'#10);
     end;
@@ -2211,21 +2229,23 @@ begin
    end;
   end;
   // The obsolete entries are written out last, verbatim and as a block, just like GNU gettext does place them at
-  // the very end of a PO file
-  for Index:=0 to length(fObsoleteLines)-1 do begin
-   WriteString(fObsoleteLines[Index]+#10);
+  // the very end of a PO file, but only when the metadata is wanted at all
+  if aWithMetadata then begin
+   for Index:=0 to length(fObsoleteLines)-1 do begin
+    WriteString(fObsoleteLines[Index]+#10);
+   end;
   end;
  finally
   fMultipleReaderSingleWriterLock.ReleaseRead;
  end;
 end;
 
-procedure TPasMultiLang.SavePOToFile(const aFileName:string);
+procedure TPasMultiLang.SavePOToFile(const aFileName:string;const aWithMetadata:boolean=false);
 var FileStream:TFileStream;
 begin
  FileStream:=TFileStream.Create(aFileName,fmCreate);
  try
-  SavePOToStream(FileStream);
+  SavePOToStream(FileStream,aWithMetadata);
  finally
   FreeAndNil(FileStream);
  end;
