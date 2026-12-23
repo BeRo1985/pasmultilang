@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.12.23.0003';
+const PASMULTILANG_VERSION='1.00.2026.12.23.0004';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -328,12 +328,12 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
        procedure Clear(const aLock:boolean=true);
        procedure LoadFromStream(const aStream:TStream);
        procedure LoadFromFile(const aFileName:string);
-       procedure SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false);
-       procedure SaveToFile(const aFileName:string;const aWithMetadata:boolean=false);
+       procedure SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
+       procedure SaveToFile(const aFileName:string;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
        procedure LoadPOFromStream(const aStream:TStream);
        procedure LoadPOFromFile(const aFileName:string);
-       procedure SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false);
-       procedure SavePOToFile(const aFileName:string;const aWithMetadata:boolean=false);
+       procedure SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
+       procedure SavePOToFile(const aFileName:string;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
        procedure LoadMOFromStream(const aStream:TStream);
        procedure LoadMOFromFile(const aFileName:string);
        function Translate(const aOriginal:TPasMultiLangUTF8String;const aPluralIndex:TPasMultiLangSizeInt=0;const aCreateIfNotExist:boolean=false):TPasMultiLangUTF8String; overload;
@@ -1567,7 +1567,17 @@ begin
  end;
 end;
 
-procedure TPasMultiLang.SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false);
+procedure TPasMultiLang.SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
+ // A fuzzy flagged entry is left out when aExcludeFuzzy is set, just like GNU msgfmt does when building a MO file,
+ // but the header entry (the one with an empty original string) is always kept, since it does carry the catalog
+ // metadata like the plural form information
+ function KeepEntry(const aItem:TTranslationItem):boolean;
+ begin
+  result:=(not aExcludeFuzzy) or
+          (not aItem.IsFuzzy) or
+          (length(aItem.fOriginal)=0) or
+          (length(aItem.fOriginal[0])=0);
+ end;
  procedure WriteDWord(const aValue:UInt32);
 {$ifdef BIG_ENDIAN}
  var Value:UInt32;
@@ -1599,7 +1609,7 @@ procedure TPasMultiLang.SaveToStream(const aStream:TStream;const aWithMetadata:b
   end;
  end;
 var TranslationItem:TTranslationItem;
-    Index:TPasMultiLangSizeInt;
+    Index,WrittenCount:TPasMultiLangSizeInt;
 begin
  fMultipleReaderSingleWriterLock.AcquireRead;
  try
@@ -1609,9 +1619,20 @@ begin
   // carry neither the translator comments and source references nor the obsolete entries, but it does stay a
   // valid revision 2 file.
   WriteDWord(2);
-  WriteDWord(fTranslationItemList.Count);
-  if fTranslationItemList.Count>0 then begin
+  // The count of the entries which are actually written must be determined up front, since fuzzy entries can be
+  // left out via aExcludeFuzzy, so that the stored count does match the number of the following entries
+  WrittenCount:=0;
+  for TranslationItem in fTranslationItemList do begin
+   if KeepEntry(TranslationItem) then begin
+    inc(WrittenCount);
+   end;
+  end;
+  WriteDWord(WrittenCount);
+  if WrittenCount>0 then begin
    for TranslationItem in fTranslationItemList do begin
+    if not KeepEntry(TranslationItem) then begin
+     continue;
+    end;
     WriteString(TranslationItem.fContext);
     WriteDWord(length(TranslationItem.fOriginal));
     for Index:=0 to length(TranslationItem.fOriginal)-1 do begin
@@ -1647,12 +1668,12 @@ begin
  end;
 end;
 
-procedure TPasMultiLang.SaveToFile(const aFileName:string;const aWithMetadata:boolean=false);
+procedure TPasMultiLang.SaveToFile(const aFileName:string;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
 var FileStream:TFileStream;
 begin
  FileStream:=TFileStream.Create(aFileName,fmCreate);
  try
-  SaveToStream(FileStream,aWithMetadata);
+  SaveToStream(FileStream,aWithMetadata,aExcludeFuzzy);
  finally
   FreeAndNil(FileStream);
  end;
@@ -2085,8 +2106,18 @@ begin
  end;
 end;
 
-procedure TPasMultiLang.SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false);
+procedure TPasMultiLang.SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
 var TranslationItem:TTranslationItem;
+ // A fuzzy flagged entry is left out when aExcludeFuzzy is set, just like GNU msgfmt does when building a MO file,
+ // but the header entry (the one with an empty original string) is always kept, since it does carry the catalog
+ // metadata like the plural form information
+ function KeepEntry(const aItem:TTranslationItem):boolean;
+ begin
+  result:=(not aExcludeFuzzy) or
+          (not aItem.IsFuzzy) or
+          (length(aItem.fOriginal)=0) or
+          (length(aItem.fOriginal[0])=0);
+ end;
  function EscapeString(const aString:TPasMultiLangUTF8String):TPasMultiLangUTF8String;
  var Index,Len:TPasMultiLangSizeInt;
  begin
@@ -2187,7 +2218,7 @@ begin
  fMultipleReaderSingleWriterLock.AcquireRead;
  try
   for TranslationItem in fTranslationItemList do begin
-   if length(TranslationItem.fOriginal)>0 then begin
+   if (length(TranslationItem.fOriginal)>0) and KeepEntry(TranslationItem) then begin
     // The per entry metadata is written first, in the canonical GNU gettext order: translator comments, extracted
     // comments, source references, flags and then the previous untranslated string, so that a translator file does
     // round trip through a load and a save without any loss. When aWithMetadata is false, all of it is omitted, so
@@ -2240,12 +2271,12 @@ begin
  end;
 end;
 
-procedure TPasMultiLang.SavePOToFile(const aFileName:string;const aWithMetadata:boolean=false);
+procedure TPasMultiLang.SavePOToFile(const aFileName:string;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
 var FileStream:TFileStream;
 begin
  FileStream:=TFileStream.Create(aFileName,fmCreate);
  try
-  SavePOToStream(FileStream,aWithMetadata);
+  SavePOToStream(FileStream,aWithMetadata,aExcludeFuzzy);
  finally
   FreeAndNil(FileStream);
  end;
