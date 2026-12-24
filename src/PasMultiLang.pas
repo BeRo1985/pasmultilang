@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.12.24.0000';
+const PASMULTILANG_VERSION='1.00.2026.12.25.0000';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -279,7 +279,7 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
      end;
 
      TPasMultiLang=class
-      private
+      public
        type TTranslationItem=class
              private
               fContext:TPasMultiLangUTF8String;
@@ -300,6 +300,16 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
               function GetTranslated(const aPluralIndex:TPasMultiLangSizeInt=0;const aFallbackIndex:TPasMultiLangSizeInt=0):TPasMultiLangUTF8String;
               // Returns whether this entry does carry the "fuzzy" flag, which does mark it as not yet reviewed
               function IsFuzzy:boolean;
+              // The entry as it was loaded or added, read-only, for tools which do go through a catalog entry by
+              // entry, for example for merging it with a template or for counting how much of it is translated
+              property Context:TPasMultiLangUTF8String read fContext;
+              property Original:TPasMultiLangUTF8StringArray read fOriginal;
+              property Translated:TPasMultiLangUTF8StringArray read fTranslated;
+              property TranslatorComments:TPasMultiLangUTF8StringArray read fTranslatorComments;
+              property ExtractedComments:TPasMultiLangUTF8StringArray read fExtractedComments;
+              property References:TPasMultiLangUTF8StringArray read fReferences;
+              property Flags:TPasMultiLangUTF8StringArray read fFlags;
+              property PreviousComments:TPasMultiLangUTF8StringArray read fPreviousComments;
             end;
             TTranslationItemList=TPasMultiLangObjectGenericList<TTranslationItem>;
             TTranslationItemHashMap=TPasMultiLangUTF8StringHashMap<TTranslationItem>;
@@ -313,6 +323,8 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
        // directly precede such an obsolete entry, kept verbatim so that they can be written back out again at the
        // very end by SavePO without being confused with the active entries
        fObsoleteLines:TPasMultiLangUTF8StringArray;
+       // Whether a fuzzy entry does yield its translation, see the property UseFuzzy
+       fUseFuzzy:boolean;
       protected
        class function RoundUpToPowerOfTwoSizeUInt(x:TPasMultiLangSizeUInt):TPasMultiLangSizeUInt; static;
        class function GetHashMapKey(const aContext,aOriginal:TPasMultiLangUTF8String):TPasMultiLangUTF8String; static;
@@ -342,7 +354,19 @@ type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(Pt
        function TranslatePlural(const aContext,aOriginal,aOriginalPlural:TPasMultiLangUTF8String;const aCount:TPasMultiLangUInt64;const aCreateIfNotExist:boolean=false):TPasMultiLangUTF8String; overload;
        function GetPluralFormIndex(const aCount:TPasMultiLangUInt64):TPasMultiLangSizeInt;
        function SetPluralForms(const aCountPluralForms:TPasMultiLangSizeInt;const aExpression:TPasMultiLangUTF8String):boolean;
+       // The entries in the order in which they were loaded or added, the header entry with the empty original
+       // string included, for tools which do go through a catalog entry by entry. An entry does stay valid until
+       // the catalog is cleared, loaded anew or freed.
+       function CountItems:TPasMultiLangSizeInt;
+       function GetItem(const aIndex:TPasMultiLangSizeInt):TTranslationItem;
+       // The entry of a context and an original string, or nil when there is none
+       function FindItem(const aContext,aOriginal:TPasMultiLangUTF8String):TTranslationItem;
        property CountPluralForms:TPasMultiLangSizeInt read fCountPluralForms;
+       // Whether a fuzzy entry, whose translation is not yet reviewed, does yield that translation instead of the
+       // original string. Off by default, just like the GNU gettext runtime does it with a MO file that msgfmt did
+       // build without the fuzzy entries; on for an application which does rather show an unreviewed translation,
+       // for example a machine translation, than the original string.
+       property UseFuzzy:boolean read fUseFuzzy write fUseFuzzy;
      end;
 
 implementation
@@ -1430,6 +1454,7 @@ begin
  fTranslationItemHashMap:=TTranslationItemHashMap.Create(nil);
  fPluralFormInstructions:=nil;
  fObsoleteLines:=nil;
+ fUseFuzzy:=false;
  SetDefaultPluralFormsUnlocked;
 end;
 
@@ -2448,13 +2473,13 @@ var HashMapKey:TPasMultiLangUTF8String;
 begin
  HashMapKey:=GetHashMapKey(aContext,aOriginal);
  TranslationItem:=fTranslationItemHashMap[HashMapKey];
- if assigned(TranslationItem) and not TranslationItem.IsFuzzy then begin
+ if assigned(TranslationItem) and (fUseFuzzy or not TranslationItem.IsFuzzy) then begin
   result:=TranslationItem.GetTranslated(aPluralIndex,aFallbackIndex);
  end else begin
   // The entry is either not present at all, or it is present but flagged as fuzzy, which does mark its translation
-  // as not yet reviewed. In both cases the original string is used instead, just like the GNU gettext runtime does
-  // with a MO file that msgfmt did build without the fuzzy entries. The source language fallback index does select
-  // between the singular and the plural original here.
+  // as not yet reviewed, while UseFuzzy is off. In both cases the original string is used instead, just like the GNU
+  // gettext runtime does with a MO file that msgfmt did build without the fuzzy entries. The source language
+  // fallback index does select between the singular and the plural original here.
   if (length(aOriginalPlural)>0) and (aFallbackIndex>0) then begin
    result:=aOriginalPlural;
   end else begin
@@ -2552,6 +2577,40 @@ begin
   finally
    fMultipleReaderSingleWriterLock.ReleaseWrite;
   end;
+ end;
+end;
+
+function TPasMultiLang.CountItems:TPasMultiLangSizeInt;
+begin
+ fMultipleReaderSingleWriterLock.AcquireRead;
+ try
+  result:=fTranslationItemList.Count;
+ finally
+  fMultipleReaderSingleWriterLock.ReleaseRead;
+ end;
+end;
+
+function TPasMultiLang.GetItem(const aIndex:TPasMultiLangSizeInt):TTranslationItem;
+begin
+ fMultipleReaderSingleWriterLock.AcquireRead;
+ try
+  if (aIndex>=0) and (aIndex<fTranslationItemList.Count) then begin
+   result:=fTranslationItemList[aIndex];
+  end else begin
+   result:=nil;
+  end;
+ finally
+  fMultipleReaderSingleWriterLock.ReleaseRead;
+ end;
+end;
+
+function TPasMultiLang.FindItem(const aContext,aOriginal:TPasMultiLangUTF8String):TTranslationItem;
+begin
+ fMultipleReaderSingleWriterLock.AcquireRead;
+ try
+  result:=fTranslationItemHashMap[GetHashMapKey(aContext,aOriginal)];
+ finally
+  fMultipleReaderSingleWriterLock.ReleaseRead;
  end;
 end;
 
