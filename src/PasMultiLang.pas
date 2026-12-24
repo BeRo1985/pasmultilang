@@ -147,7 +147,7 @@ interface
 
 uses SysUtils,Classes,Math,PasMP;
 
-const PASMULTILANG_VERSION='1.00.2026.12.23.0004';
+const PASMULTILANG_VERSION='1.00.2026.12.24.0000';
 
 type TPasMultiLangSizeInt={$if declared(NativeInt)}NativeInt{$elseif declared(PtrInt)}PtrInt{$else}Int32{$ifend};
      TPasMultiLangSizeUInt={$if declared(NativeUInt)}NativeUInt{$elseif declared(PtrUInt)}PtrUInt{$else}UInt32{$ifend};
@@ -1568,12 +1568,15 @@ begin
 end;
 
 procedure TPasMultiLang.SaveToStream(const aStream:TStream;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
- // A fuzzy flagged entry is left out when aExcludeFuzzy is set, just like GNU msgfmt does when building a MO file,
- // but the header entry (the one with an empty original string) is always kept, since it does carry the catalog
- // metadata like the plural form information
+ // A fuzzy flagged entry is only written when the metadata, and thereby its flags, is written as well and the
+ // caller did not ask to exclude fuzzy entries; in every other case it is left out, just like GNU msgfmt does when
+ // building a MO file. This keeps a fuzzy entry from losing its flag, and thereby its fuzzy status, on a save
+ // without metadata, which would otherwise wrongly turn its unreviewed translation into a reviewed one. The header
+ // entry (the one with an empty original string) is always kept, since it does carry the catalog metadata like the
+ // plural form information.
  function KeepEntry(const aItem:TTranslationItem):boolean;
  begin
-  result:=(not aExcludeFuzzy) or
+  result:=(aWithMetadata and not aExcludeFuzzy) or
           (not aItem.IsFuzzy) or
           (length(aItem.fOriginal)=0) or
           (length(aItem.fOriginal[0])=0);
@@ -2108,12 +2111,15 @@ end;
 
 procedure TPasMultiLang.SavePOToStream(const aStream:TStream;const aWithMetadata:boolean=false;const aExcludeFuzzy:boolean=false);
 var TranslationItem:TTranslationItem;
- // A fuzzy flagged entry is left out when aExcludeFuzzy is set, just like GNU msgfmt does when building a MO file,
- // but the header entry (the one with an empty original string) is always kept, since it does carry the catalog
- // metadata like the plural form information
+ // A fuzzy flagged entry is only written when the metadata, and thereby its flags, is written as well and the
+ // caller did not ask to exclude fuzzy entries; in every other case it is left out, just like GNU msgfmt does when
+ // building a MO file. This keeps a fuzzy entry from losing its flag, and thereby its fuzzy status, on a save
+ // without metadata, which would otherwise wrongly turn its unreviewed translation into a reviewed one. The header
+ // entry (the one with an empty original string) is always kept, since it does carry the catalog metadata like the
+ // plural form information.
  function KeepEntry(const aItem:TTranslationItem):boolean;
  begin
-  result:=(not aExcludeFuzzy) or
+  result:=(aWithMetadata and not aExcludeFuzzy) or
           (not aItem.IsFuzzy) or
           (length(aItem.fOriginal)=0) or
           (length(aItem.fOriginal[0])=0);
